@@ -248,6 +248,144 @@ actor ManifestCacheActor {
     }
 }
 
+// MARK: - ManifestGitInformationCacheActor
+
+/// Caches repository identity and git context used by manifest evaluation.
+actor ManifestGitInformationCacheActor {
+    private enum RepositoryKey: Equatable {
+        case repository(AbsolutePath)
+        case notRepository
+    }
+
+    private enum CachedGitInformation {
+        case value(ContextModel.GitInformation?)
+    }
+
+    private var repositoryKeyCache: [AbsolutePath: RepositoryKey] = [:]
+    private var gitInformationByRepository: [AbsolutePath: CachedGitInformation] = [:]
+    private var gitInformationByDirectory: [AbsolutePath: CachedGitInformation] = [:]
+
+    func clear() {
+        self.repositoryKeyCache.removeAll()
+        self.gitInformationByRepository.removeAll()
+        self.gitInformationByDirectory.removeAll()
+    }
+
+    func gitInformation(for directory: AbsolutePath) -> ContextModel.GitInformation? {
+        if let cached = self.gitInformationByDirectory[directory] {
+            switch cached {
+            case .value(let info):
+                return info
+            }
+        }
+
+        let repositoryKey = self.repositoryKey(for: directory)
+        if case .repository(let gitDirectory) = repositoryKey,
+           let cached = self.gitInformationByRepository[gitDirectory]
+        {
+            switch cached {
+            case .value(let info):
+                self.gitInformationByDirectory[directory] = .value(info)
+                return info
+            }
+        }
+
+        let gitInformation = Self.loadGitInformation(for: directory)
+        self.gitInformationByDirectory[directory] = .value(gitInformation)
+        if case .repository(let gitDirectory) = repositoryKey {
+            self.gitInformationByRepository[gitDirectory] = .value(gitInformation)
+        }
+
+        return gitInformation
+    }
+
+    private func repositoryKey(for directory: AbsolutePath) -> RepositoryKey {
+        if let cached = self.repositoryKeyCache[directory] {
+            return cached
+        }
+
+        var visitedPaths = [AbsolutePath]()
+        var currentPath = directory
+        while true {
+            if let cached = self.repositoryKeyCache[currentPath] {
+                self.storeRepositoryKey(cached, for: visitedPaths)
+                return cached
+            }
+
+            visitedPaths.append(currentPath)
+
+            if let repositoryPath = Self.repositoryPathIfAny(for: currentPath) {
+                let normalizedRepositoryPath = (try? resolveSymlinks(repositoryPath)) ?? repositoryPath
+                let key: RepositoryKey = .repository(normalizedRepositoryPath)
+                self.storeRepositoryKey(key, for: visitedPaths)
+                return key
+            }
+
+            if currentPath.isRoot {
+                break
+            }
+            currentPath = currentPath.parentDirectory
+        }
+
+        self.storeRepositoryKey(.notRepository, for: visitedPaths)
+        return .notRepository
+    }
+
+    private func storeRepositoryKey(_ key: RepositoryKey, for paths: [AbsolutePath]) {
+        for path in paths {
+            self.repositoryKeyCache[path] = key
+        }
+    }
+
+    private static func repositoryPathIfAny(for directory: AbsolutePath) -> AbsolutePath? {
+        let gitPath = directory.appending(component: ".git")
+        if localFileSystem.isDirectory(gitPath) {
+            return gitPath
+        }
+
+        guard localFileSystem.isFile(gitPath),
+              let gitPathContents = try? localFileSystem.readFileContents(gitPath)
+        else {
+            return nil
+        }
+
+        let contentString = String(decoding: gitPathContents.contents, as: UTF8.self)
+        guard let firstLine = contentString.split(whereSeparator: \.isNewline).first else {
+            return nil
+        }
+
+        let expectedPrefix = "gitdir:"
+        let firstLineString = String(firstLine)
+        guard firstLineString.lowercased().hasPrefix(expectedPrefix) else {
+            return nil
+        }
+
+        let gitDirectoryString = firstLineString
+            .dropFirst(expectedPrefix.count)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !gitDirectoryString.isEmpty else {
+            return nil
+        }
+
+        return try? AbsolutePath(validating: gitDirectoryString, relativeTo: directory)
+    }
+
+    private static func loadGitInformation(for directory: AbsolutePath) -> ContextModel.GitInformation? {
+        do {
+            let repo = GitRepository(path: directory)
+            // These Git operations might block, consider making them async if performance is critical
+            return try ContextModel.GitInformation(
+                currentTag: repo.getCurrentTag(),
+                currentCommit: repo.getCurrentRevision().identifier,
+                hasUncommittedChanges: repo.hasUncommittedChanges()
+            )
+        } catch {
+            // Ignore errors getting git info
+            return nil
+        }
+    }
+}
+
 // MARK: - ManifestLoader
 
 /// Utility class for loading manifest files.
@@ -274,6 +412,7 @@ public final class ManifestLoader: ManifestLoaderProtocol {
 
     private let useInMemoryCache: Bool
     private let memoryCacheActor = ManifestCacheActor()
+    private let gitInformationCacheActor = ManifestGitInformationCacheActor()
 
     public init(
         toolchain: UserToolchain,
@@ -850,19 +989,9 @@ public final class ManifestLoader: ManifestLoaderProtocol {
             do {
                 let packageDirectory = manifestPath.parentDirectory.pathString
 
-                let gitInformation: ContextModel.GitInformation?
-                do {
-                    let repo = GitRepository(path: manifestPath.parentDirectory)
-                    // These Git operations might block, consider making them async if performance is critical
-                    gitInformation = ContextModel.GitInformation(
-                        currentTag: repo.getCurrentTag(),
-                        currentCommit: try repo.getCurrentRevision().identifier,
-                        hasUncommittedChanges: repo.hasUncommittedChanges()
-                    )
-                } catch {
-                    // Ignore errors getting git info
-                    gitInformation = nil
-                }
+                let gitInformation = await self.gitInformationCacheActor.gitInformation(
+                    for: manifestPath.parentDirectory
+                )
 
                 let contextModel = ContextModel(
                     packageDirectory: packageDirectory,
@@ -985,6 +1114,7 @@ public final class ManifestLoader: ManifestLoaderProtocol {
     /// reset internal cache
     public func resetCache(observabilityScope: ObservabilityScope) async {
         await self.memoryCacheActor.clear()
+        await self.gitInformationCacheActor.clear()
     }
 
     /// reset internal state and purge shared cache
